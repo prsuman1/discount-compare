@@ -8,7 +8,7 @@ st.title("MRP Selling - Discount Analysis Dashboard")
 # ── Load Data (cached) ────────────────────────────────────────
 @st.cache_data
 def load_data():
-    df = pd.read_csv("groupwise data - 2017.csv")
+    df = pd.read_parquet("data.parquet")
     df["month"] = pd.to_datetime(df["month"])
     df["year"] = df["month"].dt.year
     df["month_str"] = df["month"].dt.strftime("%Y-%m")
