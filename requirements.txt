@@ -1,4 +1,5 @@
 pandas
 numpy
 openpyxl
-streamlit
+streamlit>=1.45.0
+altair>=5.0.0
