@@ -19,14 +19,18 @@ df = load_data()
 # ── Sidebar Controls ──────────────────────────────────────────
 st.sidebar.header("Filters")
 volume_threshold = st.sidebar.slider(
-    "Volume Threshold %",
+    "Volume Threshold % (Groups)",
     min_value=10, max_value=100, value=80, step=5,
     help="Include groups contributing to top X% of overall volume"
 )
-
+company_threshold = st.sidebar.slider(
+    "Company Sales Threshold %",
+    min_value=10, max_value=100, value=70, step=5,
+    help="Within selected groups, include companies contributing to top Y% of sales"
+)
 view_mode = st.sidebar.radio("View", ["Month on Month", "Year on Year"])
 
-# ── Compute Volume Ranking ────────────────────────────────────
+# ── Compute Volume Ranking (Groups) ──────────────────────────
 @st.cache_data
 def compute_group_volumes(data):
     group_vol = data.groupby("group")["total_qty"].sum().reset_index()
@@ -40,21 +44,42 @@ def compute_group_volumes(data):
 
 group_vol = compute_group_volumes(df)
 
-def get_top_groups(group_vol, threshold):
-    mask = group_vol["cumulative_pct"] <= threshold
-    # include the first group that crosses threshold
-    first_over = group_vol[~mask]
+def get_top_entries(ranking_df, threshold, name_col):
+    mask = ranking_df["cumulative_pct"] <= threshold
+    first_over = ranking_df[~mask]
     if len(first_over) > 0:
         mask.iloc[first_over.index[0]] = True
-    return set(group_vol[mask]["group"])
+    return set(ranking_df[mask][name_col])
 
-top_groups = get_top_groups(group_vol, volume_threshold)
+top_groups = get_top_entries(group_vol, volume_threshold, "group")
+
+# ── Compute Company Ranking (within top groups) ──────────────
+@st.cache_data
+def compute_company_sales(data, top_groups_tuple):
+    top_groups_set = set(top_groups_tuple)
+    filtered = data[data["group"].isin(top_groups_set)]
+    comp_vol = filtered.groupby("company")["total_sales"].sum().reset_index()
+    comp_vol.columns = ["company", "overall_sales"]
+    comp_vol = comp_vol.sort_values("overall_sales", ascending=False).reset_index(drop=True)
+    total_sales = comp_vol["overall_sales"].sum()
+    comp_vol["cumulative_sales"] = comp_vol["overall_sales"].cumsum()
+    comp_vol["cumulative_pct"] = comp_vol["cumulative_sales"] / total_sales * 100
+    comp_vol["rank"] = range(1, len(comp_vol) + 1)
+    return comp_vol
+
+company_vol = compute_company_sales(df, tuple(sorted(top_groups)))
+top_companies = get_top_entries(company_vol, company_threshold, "company")
 
 # ── Sidebar Stats ─────────────────────────────────────────────
 st.sidebar.markdown("---")
+st.sidebar.subheader("Groups")
 st.sidebar.metric("Total Groups", f"{len(group_vol):,}")
 st.sidebar.metric(f"Groups in Top {volume_threshold}%", f"{len(top_groups):,}")
-st.sidebar.metric("% of Groups Selected", f"{len(top_groups)/len(group_vol)*100:.1f}%")
+
+st.sidebar.subheader("Companies")
+total_companies = df["company"].nunique()
+st.sidebar.metric("Total Companies", f"{total_companies:,}")
+st.sidebar.metric(f"Companies in Top {company_threshold}%", f"{len(top_companies):,}")
 
 # ── Helper ────────────────────────────────────────────────────
 def weighted_avg(data, value_col, weight_col):
@@ -78,17 +103,17 @@ ethical["ethical_discount_pct"] = ethical["ethical_discount_pct"].replace([np.in
 generic = df[df["type"] == "Generic"].copy()
 
 # Ethical-to-Generic merged
-ethical_mrp = ethical[["group", "month", "month_str", "year", "average_mrp_exc_tax", "total_qty", "total_sales"]].rename(
+ethical_mrp = ethical[["group", "company", "month", "month_str", "year", "average_mrp_exc_tax", "total_qty", "total_sales"]].rename(
     columns={"average_mrp_exc_tax": "ethical_mrp_total", "total_qty": "ethical_qty", "total_sales": "ethical_sales"}
 )
 ethical_mrp["ethical_mrp_per_unit"] = ethical_mrp["ethical_mrp_total"] / ethical_mrp["ethical_qty"]
 
-generic_data = generic[["group", "month", "total_sales", "total_qty"]].rename(
+generic_data = generic[["group", "company", "month", "total_sales", "total_qty"]].rename(
     columns={"total_sales": "generic_total_sales", "total_qty": "generic_qty"}
 )
 generic_data["generic_sp_per_unit"] = generic_data["generic_total_sales"] / generic_data["generic_qty"]
 
-merged = pd.merge(ethical_mrp, generic_data, on=["group", "month"], how="inner")
+merged = pd.merge(ethical_mrp, generic_data, on=["group", "company", "month"], how="inner")
 merged = merged[(merged["ethical_mrp_per_unit"] > 0) & (merged["generic_sp_per_unit"] > 0)]
 merged["eth_to_gen_discount_pct"] = (
     (merged["ethical_mrp_per_unit"] - merged["generic_sp_per_unit"])
@@ -112,7 +137,7 @@ def agg_ethical_discount(data, period_col):
             "Simple Avg Discount %": x["ethical_discount_pct"].mean(),
             "Total Qty": x["total_qty"].sum(),
             "Total Sales": x["total_sales"].sum(),
-            "Total MRP Value": (x["average_mrp_exc_tax"]).sum(),
+            "Total MRP Value": x["average_mrp_exc_tax"].sum(),
         })
     ).reset_index()
 
@@ -144,13 +169,42 @@ else:
     period_col = "year"
     period_label = "Year"
 
-# All groups
+# Filter masks
+mask_grp_eth = ethical["group"].isin(top_groups)
+mask_both_eth = mask_grp_eth & ethical["company"].isin(top_companies)
+mask_grp_merged = merged["group"].isin(top_groups)
+mask_both_merged = mask_grp_merged & merged["company"].isin(top_companies)
+
+# All / Top Groups / Top Groups + Top Companies
 eth_all = agg_ethical_discount(ethical, period_col)
-eth_top = agg_ethical_discount(ethical[ethical["group"].isin(top_groups)], period_col)
+eth_grp = agg_ethical_discount(ethical[mask_grp_eth], period_col)
+eth_both = agg_ethical_discount(ethical[mask_both_eth], period_col)
+
 eg_all = agg_eth_to_gen(merged, period_col)
-eg_top = agg_eth_to_gen(merged[merged["group"].isin(top_groups)], period_col)
+eg_grp = agg_eth_to_gen(merged[mask_grp_merged], period_col)
+eg_both = agg_eth_to_gen(merged[mask_both_merged], period_col)
+
 es_all = agg_eth_sell_to_gen_sell(merged, period_col)
-es_top = agg_eth_sell_to_gen_sell(merged[merged["group"].isin(top_groups)], period_col)
+es_grp = agg_eth_sell_to_gen_sell(merged[mask_grp_merged], period_col)
+es_both = agg_eth_sell_to_gen_sell(merged[mask_both_merged], period_col)
+
+# ── Display helpers ───────────────────────────────────────────
+COL_LABELS = [
+    "All",
+    f"Top {volume_threshold}% Groups ({len(top_groups):,} groups)",
+    f"Top {volume_threshold}% Groups + Top {company_threshold}% Companies ({len(top_companies):,} cos)",
+]
+
+def render_section(col, label, data, period_col, period_label, fmt_dict):
+    with col:
+        st.subheader(label)
+        if not data.empty:
+            chart_cols = [c for c in data.columns if "%" in c]
+            st.line_chart(data.set_index(period_col)[chart_cols])
+            st.dataframe(
+                data.rename(columns={period_col: period_label}).style.format(fmt_dict),
+                use_container_width=True, hide_index=True
+            )
 
 # ── Display ───────────────────────────────────────────────────
 st.markdown("---")
@@ -161,116 +215,61 @@ tab1, tab2, tab3 = st.tabs([
     "Customer Saving (Ethical Selling vs Generic Selling)",
 ])
 
-# ── Tab 1: Ethical Discount ───────────────────────────────────
+eth_fmt = {
+    "Wtd Avg Discount %": "{:.2f}", "Simple Avg Discount %": "{:.2f}",
+    "Total Qty": "{:,.0f}", "Total Sales": "{:,.0f}", "Total MRP Value": "{:,.0f}",
+}
+eg_fmt = {
+    "Wtd Avg Discount %": "{:.2f}", "Simple Avg Discount %": "{:.2f}",
+    "Total Generic Qty": "{:,.0f}", "Total Ethical Qty": "{:,.0f}",
+}
+es_fmt = {
+    "Wtd Avg Saving %": "{:.2f}", "Simple Avg Saving %": "{:.2f}",
+    "Total Generic Qty": "{:,.0f}", "Total Ethical Qty": "{:,.0f}",
+}
+
 with tab1:
     st.header("Ethical Discount % (MRP vs Selling Price)")
     st.caption("How much discount are we giving on Ethical medicines from MRP?")
+    cols = st.columns(3)
+    for col, label, data in zip(cols, COL_LABELS, [eth_all, eth_grp, eth_both]):
+        render_section(col, label, data, period_col, period_label, eth_fmt)
 
-    col1, col2 = st.columns(2)
-
-    with col1:
-        st.subheader("All Groups")
-        if not eth_all.empty:
-            chart_data_all = eth_all.set_index(period_col)[["Wtd Avg Discount %", "Simple Avg Discount %"]]
-            st.line_chart(chart_data_all)
-            st.dataframe(eth_all.rename(columns={period_col: period_label}).style.format({
-                "Wtd Avg Discount %": "{:.2f}",
-                "Simple Avg Discount %": "{:.2f}",
-                "Total Qty": "{:,.0f}",
-                "Total Sales": "{:,.0f}",
-                "Total MRP Value": "{:,.0f}",
-            }), use_container_width=True, hide_index=True)
-
-    with col2:
-        st.subheader(f"Top {volume_threshold}% Volume Groups ({len(top_groups):,} groups)")
-        if not eth_top.empty:
-            chart_data_top = eth_top.set_index(period_col)[["Wtd Avg Discount %", "Simple Avg Discount %"]]
-            st.line_chart(chart_data_top)
-            st.dataframe(eth_top.rename(columns={period_col: period_label}).style.format({
-                "Wtd Avg Discount %": "{:.2f}",
-                "Simple Avg Discount %": "{:.2f}",
-                "Total Qty": "{:,.0f}",
-                "Total Sales": "{:,.0f}",
-                "Total MRP Value": "{:,.0f}",
-            }), use_container_width=True, hide_index=True)
-
-# ── Tab 2: Ethical MRP to Generic Selling ─────────────────────
 with tab2:
     st.header("Ethical MRP to Generic Selling Price Discount %")
     st.caption("How much cheaper is the Generic selling price vs Ethical MRP per unit? (This is the discount pitch to customers)")
+    cols = st.columns(3)
+    for col, label, data in zip(cols, COL_LABELS, [eg_all, eg_grp, eg_both]):
+        render_section(col, label, data, period_col, period_label, eg_fmt)
 
-    col3, col4 = st.columns(2)
-
-    with col3:
-        st.subheader("All Groups")
-        if not eg_all.empty:
-            chart_data_eg_all = eg_all.set_index(period_col)[["Wtd Avg Discount %", "Simple Avg Discount %"]]
-            st.line_chart(chart_data_eg_all)
-            st.dataframe(eg_all.rename(columns={period_col: period_label}).style.format({
-                "Wtd Avg Discount %": "{:.2f}",
-                "Simple Avg Discount %": "{:.2f}",
-                "Total Generic Qty": "{:,.0f}",
-                "Total Ethical Qty": "{:,.0f}",
-            }), use_container_width=True, hide_index=True)
-
-    with col4:
-        st.subheader(f"Top {volume_threshold}% Volume Groups ({len(top_groups):,} groups)")
-        if not eg_top.empty:
-            chart_data_eg_top = eg_top.set_index(period_col)[["Wtd Avg Discount %", "Simple Avg Discount %"]]
-            st.line_chart(chart_data_eg_top)
-            st.dataframe(eg_top.rename(columns={period_col: period_label}).style.format({
-                "Wtd Avg Discount %": "{:.2f}",
-                "Simple Avg Discount %": "{:.2f}",
-                "Total Generic Qty": "{:,.0f}",
-                "Total Ethical Qty": "{:,.0f}",
-            }), use_container_width=True, hide_index=True)
-
-# ── Tab 3: Customer Saving (Ethical Selling vs Generic Selling)
 with tab3:
     st.header("Customer Saving % (Ethical Selling vs Generic Selling)")
     st.caption("How much does a customer save by switching from Ethical to Generic? Compares actual selling prices per unit, not MRP.")
-
-    col5, col6 = st.columns(2)
-
-    with col5:
-        st.subheader("All Groups")
-        if not es_all.empty:
-            chart_data_es_all = es_all.set_index(period_col)[["Wtd Avg Saving %", "Simple Avg Saving %"]]
-            st.line_chart(chart_data_es_all)
-            st.dataframe(es_all.rename(columns={period_col: period_label}).style.format({
-                "Wtd Avg Saving %": "{:.2f}",
-                "Simple Avg Saving %": "{:.2f}",
-                "Total Generic Qty": "{:,.0f}",
-                "Total Ethical Qty": "{:,.0f}",
-            }), use_container_width=True, hide_index=True)
-
-    with col6:
-        st.subheader(f"Top {volume_threshold}% Volume Groups ({len(top_groups):,} groups)")
-        if not es_top.empty:
-            chart_data_es_top = es_top.set_index(period_col)[["Wtd Avg Saving %", "Simple Avg Saving %"]]
-            st.line_chart(chart_data_es_top)
-            st.dataframe(es_top.rename(columns={period_col: period_label}).style.format({
-                "Wtd Avg Saving %": "{:.2f}",
-                "Simple Avg Saving %": "{:.2f}",
-                "Total Generic Qty": "{:,.0f}",
-                "Total Ethical Qty": "{:,.0f}",
-            }), use_container_width=True, hide_index=True)
+    cols = st.columns(3)
+    for col, label, data in zip(cols, COL_LABELS, [es_all, es_grp, es_both]):
+        render_section(col, label, data, period_col, period_label, es_fmt)
 
 st.markdown("---")
 
-# ── Section 3: Group Detail ──────────────────────────────────
-with st.expander("Group Volume Detail (click to expand)"):
+# ── Detail Expanders ──────────────────────────────────────────
+with st.expander("Group Volume Detail"):
     display_vol = group_vol.copy()
-    display_vol["In Selected Top %"] = display_vol["group"].isin(top_groups)
+    display_vol["In Top %"] = display_vol["group"].isin(top_groups)
     st.dataframe(
         display_vol.rename(columns={
-            "group": "Group",
-            "overall_qty": "Overall Qty",
-            "cumulative_pct": "Cumulative Volume %",
-            "rank": "Rank",
-        }).style.format({
-            "Overall Qty": "{:,.0f}",
-            "Cumulative Volume %": "{:.2f}",
-        }),
+            "group": "Group", "overall_qty": "Overall Qty",
+            "cumulative_pct": "Cumulative Volume %", "rank": "Rank",
+        }).style.format({"Overall Qty": "{:,.0f}", "Cumulative Volume %": "{:.2f}"}),
+        use_container_width=True, hide_index=True
+    )
+
+with st.expander("Company Sales Detail (within selected groups)"):
+    display_comp = company_vol.copy()
+    display_comp["In Top %"] = display_comp["company"].isin(top_companies)
+    st.dataframe(
+        display_comp.rename(columns={
+            "company": "Company", "overall_sales": "Overall Sales",
+            "cumulative_pct": "Cumulative Sales %", "rank": "Rank",
+        }).style.format({"Overall Sales": "{:,.0f}", "Cumulative Sales %": "{:.2f}"}),
         use_container_width=True, hide_index=True
     )
